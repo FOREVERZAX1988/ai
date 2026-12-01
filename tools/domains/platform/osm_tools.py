@@ -25,7 +25,8 @@ def _map_root() -> Path:
 
     return Path(Paths.mapd_root()) / "offline"
   except Exception:
-    return Path("/data/media/0/osm/offline")
+    base = "/data/osm" if Path("/etc/som_id").exists() else "/data/media/0/osm"
+    return Path(base) / "offline"
 
 
 def _shm_params(params: Params) -> Params:
