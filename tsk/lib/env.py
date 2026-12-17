@@ -65,7 +65,12 @@ def setup():
     ),
     "SshEnabled": "1",
     "HasAcceptedTerms": "2",
-    "CompletedTrainingVersion": "0.2.0",
+    # Must match openpilot's common.version.training_version ("2"): the main UI
+    # gating compares CompletedTrainingVersion == training_version, and a
+    # non-matching value (e.g. the old "0.2.0") relocks onboarding on every
+    # boot, leaving the WebUI stuck on "无法开始驾驶". mici's skip-dm check
+    # (not in (None, "0")) still passes for "2".
+    "CompletedTrainingVersion": "2",
   }
   for name, value in files.items():
     with open(f"{params_dir}/{name}", "w") as f:
