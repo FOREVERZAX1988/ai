@@ -9,7 +9,8 @@ from typing import Any, Callable
 
 from ai.system.paths import is_comma_device, openpilot_root, source_path
 
-_MANAGER_PATTERN = "manager/manager.py"
+_MANAGER_PATTERN = r"(^|/)manager\.py( |$)"
+_MANAGER_LOCK_PATH = "/dev/shm/openpilot_manager.lock"
 
 
 async def reboot_device(*, delay_sec: int = 3) -> dict[str, Any]:
@@ -63,6 +64,49 @@ def _manager_running() -> bool:
     return False
 
 
+def _manager_lock_pid() -> int | None:
+  """Pid of the live manager that holds the singleton lock, if any.
+
+  manager.py records its pid in /dev/shm/openpilot_manager.lock after taking
+  the flock. Reading it catches a manager whose cmdline the pgrep patterns
+  miss, and is what a second start would collide with.
+  """
+  try:
+    with open(_MANAGER_LOCK_PATH, encoding="ascii", errors="ignore") as f:
+      raw = f.read(32).strip()
+    pid = int(raw)
+  except (OSError, ValueError):
+    return None
+  if pid <= 0:
+    return None
+  try:
+    os.kill(pid, 0)
+  except ProcessLookupError:
+    return None
+  except PermissionError:
+    pass
+  except OSError:
+    return None
+  try:
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+      if b"manager" not in f.read():
+        return None
+  except OSError:
+    return None
+  return pid
+
+
+async def _wait_manager_exit(timeout_s: float) -> bool:
+  """Wait until no manager process holds the singleton lock any more."""
+  deadline = time.monotonic() + timeout_s
+  while True:
+    if _manager_lock_pid() is None and not _manager_running():
+      return True
+    if time.monotonic() >= deadline:
+      return False
+    await asyncio.sleep(0.25)
+
+
 async def manager_control(
   action: str,
   *,
@@ -95,7 +139,17 @@ async def manager_control(
 
   if action == "restart":
     await _pkill(_MANAGER_PATTERN)
-    await asyncio.sleep(1.0)
+    # manager.py stops every daemon in manager_cleanup() before exiting, which
+    # can take several seconds. Starting before the old instance released the
+    # singleton lock would only produce a second manager that exits on the
+    # lock and leaves the stack with no supervisor.
+    if not await _wait_manager_exit(45.0):
+      return {
+        "ok": False,
+        "error": "old manager did not exit within 45s; refusing to start a second instance",
+        "running": _manager_running(),
+        "lock_pid": _manager_lock_pid(),
+      }
     action = "start"
 
   if action == "rebuild":
@@ -139,6 +193,17 @@ async def manager_control(
   if action == "start":
     if not manager_py.is_file():
       return {"ok": False, "error": f"manager.py not found: {manager_py}"}
+    # Starting a second manager while one is alive is what used to produce the
+    # loggerd/encoderd start/kill storm: both supervisors fight over the same
+    # daemons and msgq endpoints. A single instance is the contract.
+    holder = _manager_lock_pid()
+    if holder is not None or _manager_running():
+      return {
+        "ok": True,
+        "message": "manager is already running; refusing to start a second instance",
+        "pid": holder,
+        "running": True,
+      }
     env = os.environ.copy()
     if use_webcam:
       env["USE_WEBCAM"] = "1"
