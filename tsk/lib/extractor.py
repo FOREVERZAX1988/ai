@@ -65,6 +65,7 @@ class TSKExtractor:
   # Confirmed working on the following versions
   APPLICATION_VERSIONS = {
     b'\x018965B4209000\x00\x00\x00\x00': b'\x01!!!!!!!!!!!!!!!!',  # 2021 RAV4 Prime
+    b'\x018965B4221000\x00\x00\x00\x00': b'\x01!!!!!!!!!!!!!!!!',  # 2022 RAV4 Prime
     b'\x018965B4233100\x00\x00\x00\x00': b'\x01!!!!!!!!!!!!!!!!',  # 2023 RAV4 Prime
     b'\x018965B4509100\x00\x00\x00\x00': b'\x01!!!!!!!!!!!!!!!!',  # 2021 Sienna
   }
@@ -78,14 +79,68 @@ class TSKExtractor:
 
   @classmethod
   def _connect_panda(cls):
-    """Connect to the panda. The manager's pandad has already flashed the firmware."""
+    """Connect to the panda that is actually attached to the vehicle harness.
+
+    A comma three (TICI DOS) can expose two ``3801:ddcc`` USB pandas at once:
+    the internal F4 panda (offboard / ``car_harness_status=0``, ~1.5V) and an
+    external OBD-connected panda (``car_harness_status!=0``, ~12V). Taking
+    ``Panda.list()[0]`` blindly picks the wrong USB device on such setups, so
+    every UDS request times out and the UI reports「未检测到车辆」.
+
+    Prefer the powered, harness-attached panda (and H7 over F4 when several are
+    attached), while closing every unused USB handle.
+    """
     Panda = import_panda_class()
 
     panda_serials = Panda.list()
     if not panda_serials:
       raise PandaError("No panda found")
 
-    cls._panda = Panda(panda_serials[0])
+    candidates = []
+    errors = []
+    for serial in panda_serials:
+      try:
+        panda = Panda(serial)
+      except Exception as e:
+        errors.append(f"{serial}: {e}")
+        continue
+      try:
+        health = panda.health()
+        try:
+          mcu = str(panda.get_mcu_type())
+        except Exception:
+          mcu = ""
+      except Exception as e:
+        try:
+          panda.close()
+        except Exception:
+          pass
+        errors.append(f"{serial}: {e}")
+        continue
+
+      harness = int(health.get("car_harness_status") or 0)
+      voltage = int(health.get("voltage") or 0)
+      # voltage is reported in mV (~12000 for a powered 12V panda, ~150 when offboard).
+      score = (1 if harness != 0 else 0, 1 if voltage >= 6000 else 0,
+               1 if "H7" in mcu else 0)
+      candidates.append((score, serial, panda, health))
+      if score[0] and score[1]:
+        break
+
+    if not candidates:
+      raise PandaError("No panda found: " + "; ".join(errors))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, serial, panda, health = candidates[0]
+    for _, unused_serial, unused_panda, _ in candidates[1:]:
+      try:
+        unused_panda.close()
+      except Exception:
+        pass
+
+    print(f"Using panda {serial} (harness={health.get('car_harness_status')}, "
+          f"voltage={health.get('voltage')}, ignition={health.get('ignition_line')})", flush=True)
+    cls._panda = panda
     return cls._panda
 
   @classmethod
@@ -134,15 +189,40 @@ class TSKExtractor:
     panda = cls._connect_panda()
     panda.set_safety_mode(CarParams.SafetyModel.elm327)
 
-    uds_client = UdsClient(panda, cls.ADDR, cls.ADDR + 8, cls.BUS, timeout=0.1, response_pending_timeout=0.1)
+    uds_client = UdsClient(panda, cls.ADDR, cls.ADDR + 8, cls.BUS, timeout=0.3, response_pending_timeout=0.3)
 
-    print("Getting application versions...")
+    # Drain stale CAN frames queued while manager/pandad were stopped; a full
+    # USB rx ring can otherwise hide the UDS response until timeout.
+    for bus in range(3):
+      try:
+        panda.can_clear(1 << bus)
+      except Exception:
+        pass
+
+    print("Getting application versions...", flush=True)
+
+    def _read_app_version():
+      last_err = None
+      for attempt in range(2):
+        try:
+          return uds_client.read_data_by_identifier(DATA_IDENTIFIER_TYPE.APPLICATION_SOFTWARE_IDENTIFICATION)
+        except (AssertionError, InvalidServiceIdError, MessageTimeoutError, NegativeResponseError) as e:
+          last_err = e
+          if attempt == 0:
+            # A cold ECU in the DEFAULT diagnostic session rejects 0x22 F1 90
+            # with "service not supported in active session". Enter extended
+            # diagnostic once before declaring that no vehicle is present.
+            try:
+              uds_client.diagnostic_session_control(SESSION_TYPE.EXTENDED_DIAGNOSTIC)
+            except Exception:
+              pass
+      raise last_err
 
     try:
-      app_version = uds_client.read_data_by_identifier(DATA_IDENTIFIER_TYPE.APPLICATION_SOFTWARE_IDENTIFICATION)
-      print(f" - APPLICATION_SOFTWARE_IDENTIFICATION (application): {str(app_version)}")
-    except (AssertionError, InvalidServiceIdError, MessageTimeoutError, NegativeResponseError):
-      raise RetryError("未检测到车辆")
+      app_version = _read_app_version()
+      print(f" - APPLICATION_SOFTWARE_IDENTIFICATION (application): {str(app_version)}", flush=True)
+    except (AssertionError, InvalidServiceIdError, MessageTimeoutError, NegativeResponseError) as e:
+      raise RetryError(f"未检测到车辆（{type(e).__name__}）") from e
 
     if app_version not in cls.APPLICATION_VERSIONS:
       print(f"Unexpected application version (ignored): {str(app_version)}")
