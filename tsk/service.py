@@ -353,6 +353,23 @@ def rehydrate_can_state() -> None:
       )
 
 
+def _panda_selection_payload() -> dict[str, Any]:
+  selection = TSKExtractor.last_panda_selection
+  if selection is None:
+    return {"mode": "auto", "label": "自动识别内置熊 / 外接熊", "selected": None}
+  return {
+    "mode": "auto",
+    "label": "自动识别内置熊 / 外接熊",
+    "selected": selection.get("role"),
+    "selected_label": selection.get("role_label"),
+    "serial": selection.get("serial"),
+    "mcu": selection.get("mcu"),
+    "harness_connected": selection.get("harness_connected"),
+    "description": selection.get("description"),
+    "all": selection.get("all", []),
+  }
+
+
 def get_health() -> dict[str, Any]:
   return {
     "status": "ok",
@@ -363,6 +380,7 @@ def get_health() -> dict[str, Any]:
     "addresses": get_ipv4_addresses(),
     "dry_run": not is_agnos(),
     "is_agnos": is_agnos(),
+    "panda_selection": _panda_selection_payload(),
     **tici_info(),
   }
 
@@ -423,6 +441,7 @@ def get_summary() -> dict[str, Any]:
     "install_options": install_options,
     "busy": busy,
     "poll": busy or (not installed and (can_ready or df_ready or df_partial)),
+    "panda_selection": _panda_selection_payload(),
     **tici_info(),
   }
 
@@ -464,17 +483,21 @@ def run_extract() -> dict[str, Any]:
   try:
     secoc_key = TSKExtractor.hack()
     KeyFileManager().install_key(secoc_key)
+    selection = TSKExtractor.last_panda_selection or {}
+    prefix = f"{selection['description']}\n\n" if selection.get("description") else ""
     return {
       "ok": True,
       "key": secoc_key,
-      "message": f"成功！\n\n您的密钥：\n{format_key(secoc_key)}\n\n请立即截图保存。",
+      "message": f"{prefix}成功！\n\n您的密钥：\n{format_key(secoc_key)}\n\n请立即截图保存。",
       **get_key_status(),
     }
   except NotAGNOSError:
     return _extract_dry_run()
   except Exception as e:
     tb = traceback.format_exc()
-    return {"ok": False, "message": f"{e}\n\n{tb}\n\n{PING_REPORT}"}
+    selection = TSKExtractor.last_panda_selection or {}
+    prefix = f"{selection['description']}\n\n" if selection.get("description") else ""
+    return {"ok": False, "message": f"{prefix}{e}\n\n{tb}\n\n{PING_REPORT}"}
   finally:
     TSKExtractor._close_panda()
     panda_lock.release()

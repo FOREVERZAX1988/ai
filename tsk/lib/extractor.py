@@ -3,9 +3,10 @@ import struct
 import subprocess
 import time
 from subprocess import check_output, CalledProcessError
+from typing import Any
 
 from ai.tsk.lib.env import is_agnos, PAYLOAD_PATH
-from ai.tsk.lib.panda_connect import import_panda_class, stop_manager_and_pandad
+from ai.tsk.lib.panda_connect import stop_manager_and_pandad
 
 
 class NotAGNOSError(Exception):
@@ -76,70 +77,18 @@ class TSKExtractor:
   SECOC_KEY_OFFSET = 0x0c
 
   _panda = None
+  last_panda_selection: dict[str, Any] | None = None
 
   @classmethod
   def _connect_panda(cls):
-    """Connect to the panda that is actually attached to the vehicle harness.
+    """Auto-detect internal/external pandas and connect to the one wired to the car."""
+    from ai.tsk.lib.panda_selection import select_extraction_panda
 
-    A comma three (TICI DOS) can expose two ``3801:ddcc`` USB pandas at once:
-    the internal F4 panda (offboard / ``car_harness_status=0``, ~1.5V) and an
-    external OBD-connected panda (``car_harness_status!=0``, ~12V). Taking
-    ``Panda.list()[0]`` blindly picks the wrong USB device on such setups, so
-    every UDS request times out and the UI reports「未检测到车辆」.
-
-    Prefer the powered, harness-attached panda (and H7 over F4 when several are
-    attached), while closing every unused USB handle.
-    """
-    Panda = import_panda_class()
-
-    panda_serials = Panda.list()
-    if not panda_serials:
-      raise PandaError("No panda found")
-
-    candidates = []
-    errors = []
-    for serial in panda_serials:
-      try:
-        panda = Panda(serial)
-      except Exception as e:
-        errors.append(f"{serial}: {e}")
-        continue
-      try:
-        health = panda.health()
-        try:
-          mcu = str(panda.get_mcu_type())
-        except Exception:
-          mcu = ""
-      except Exception as e:
-        try:
-          panda.close()
-        except Exception:
-          pass
-        errors.append(f"{serial}: {e}")
-        continue
-
-      harness = int(health.get("car_harness_status") or 0)
-      voltage = int(health.get("voltage") or 0)
-      # voltage is reported in mV (~12000 for a powered 12V panda, ~150 when offboard).
-      score = (1 if harness != 0 else 0, 1 if voltage >= 6000 else 0,
-               1 if "H7" in mcu else 0)
-      candidates.append((score, serial, panda, health))
-      if score[0] and score[1]:
-        break
-
-    if not candidates:
-      raise PandaError("No panda found: " + "; ".join(errors))
-
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    _, serial, panda, health = candidates[0]
-    for _, unused_serial, unused_panda, _ in candidates[1:]:
-      try:
-        unused_panda.close()
-      except Exception:
-        pass
-
-    print(f"Using panda {serial} (harness={health.get('car_harness_status')}, "
-          f"voltage={health.get('voltage')}, ignition={health.get('ignition_line')})", flush=True)
+    panda, selection = select_extraction_panda()
+    cls.last_panda_selection = selection
+    print(f"{selection['description']} | {selection['serial']} "
+          f"({selection.get('mcu', '?')}, harness={selection.get('car_harness_status')}, "
+          f"voltage={selection.get('voltage')}, ignition={selection.get('ignition_line')})", flush=True)
     cls._panda = panda
     return cls._panda
 
@@ -222,7 +171,8 @@ class TSKExtractor:
       app_version = _read_app_version()
       print(f" - APPLICATION_SOFTWARE_IDENTIFICATION (application): {str(app_version)}", flush=True)
     except (AssertionError, InvalidServiceIdError, MessageTimeoutError, NegativeResponseError) as e:
-      raise RetryError(f"未检测到车辆（{type(e).__name__}）") from e
+      role = cls.last_panda_selection.get("role_label", "Panda") if cls.last_panda_selection else "Panda"
+      raise RetryError(f"未检测到车辆（{role}，{type(e).__name__}）") from e
 
     if app_version not in cls.APPLICATION_VERSIONS:
       print(f"Unexpected application version (ignored): {str(app_version)}")
