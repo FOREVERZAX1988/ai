@@ -233,7 +233,8 @@ class TSKExtractor:
                          f"{cls.UDS_ATTEMPTS} 次；panda 丢帧计数 "
                          f"{panda.health().get('rx_buffer_overflow', '?')}）。"
                          "请确认车辆处于「未就绪行驶」(Not Ready to Drive) 模式后重试") from e
-      raise RetryError(f"车辆未处于「未就绪行驶」(Not Ready to Drive) 模式（{type(e).__name__}）") from e
+      raise RetryError(f"UDS 会话切换被 ECU 拒绝（{e}）；请熄火并重新上电至"
+                       "「未就绪行驶」(Not Ready to Drive) 模式后重试") from e
 
     # Get bootloader version
     try:
