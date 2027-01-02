@@ -155,7 +155,7 @@ def dump(progress_cb=None, should_cancel=None) -> dict:
   panda = TSKExtractor._connect_panda()
   panda.set_safety_mode(CarParams.SafetyModel.elm327)
 
-  uds = UdsClient(panda, ADDR, ADDR + 8, BUS, timeout=0.1, response_pending_timeout=0.1)
+  uds = UdsClient(panda, ADDR, ADDR + 8, BUS, timeout=0.3, response_pending_timeout=0.3)
 
   # Mandatory programming-session flow. Inter-transition sleeps match the Bk2ol
   # reference's known-good dataflash timing; the PROGRAMMING -> PROGRAMMING repeat

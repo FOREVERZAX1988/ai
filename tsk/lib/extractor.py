@@ -3,9 +3,10 @@ import struct
 import subprocess
 import time
 from subprocess import check_output, CalledProcessError
+from typing import Any
 
 from ai.tsk.lib.env import is_agnos, PAYLOAD_PATH
-from ai.tsk.lib.panda_connect import import_panda_class, stop_manager_and_pandad
+from ai.tsk.lib.panda_connect import stop_manager_and_pandad
 
 
 class NotAGNOSError(Exception):
@@ -30,6 +31,25 @@ class RetryError(Exception):
 
 class PandaError(Exception):
   pass
+
+
+def retry_uds_call(fn, *, attempts: int = 3, drain=None,
+                   transient_exceptions: tuple[type[Exception], ...] = ()):
+  """Retry a UDS call whose response frame was dropped by CAN RX overflow.
+
+  Only transient exceptions are retried; real negative responses (e.g. vehicle
+  not in Not Ready to Drive) surface immediately without masking their cause.
+  """
+  last_err = None
+  for _ in range(attempts):
+    try:
+      return fn()
+    except transient_exceptions as e:
+      last_err = e
+      if drain is not None:
+        drain()
+      time.sleep(0.1)
+  raise last_err
 
 
 def format_version_for_error_display(version1, version2=None, length=8):
@@ -65,6 +85,7 @@ class TSKExtractor:
   # Confirmed working on the following versions
   APPLICATION_VERSIONS = {
     b'\x018965B4209000\x00\x00\x00\x00': b'\x01!!!!!!!!!!!!!!!!',  # 2021 RAV4 Prime
+    b'\x018965B4221000\x00\x00\x00\x00': b'\x01!!!!!!!!!!!!!!!!',  # 2022 RAV4 Prime
     b'\x018965B4233100\x00\x00\x00\x00': b'\x01!!!!!!!!!!!!!!!!',  # 2023 RAV4 Prime
     b'\x018965B4509100\x00\x00\x00\x00': b'\x01!!!!!!!!!!!!!!!!',  # 2021 Sienna
   }
@@ -74,18 +95,28 @@ class TSKExtractor:
   SECOC_KEY_SIZE = 0x10
   SECOC_KEY_OFFSET = 0x0c
 
+  # Panda's CAN RX ring overflows under Toyota bus load when pandad is stopped,
+  # occasionally dropping a single UDS response frame. 0.3s timed out on those
+  # gaps and got misreported as a vehicle-state error. Give the ECU more time
+  # and retry transient timeouts after draining stale ISO-TP frames.
+  UDS_TIMEOUT = 1.0
+  UDS_RESPONSE_PENDING_TIMEOUT = 5.0
+  UDS_ATTEMPTS = 3
+
   _panda = None
+  last_panda_selection: dict[str, Any] | None = None
 
   @classmethod
   def _connect_panda(cls):
-    """Connect to the panda. The manager's pandad has already flashed the firmware."""
-    Panda = import_panda_class()
+    """Auto-detect internal/external pandas and connect to the one wired to the car."""
+    from ai.tsk.lib.panda_selection import select_extraction_panda
 
-    panda_serials = Panda.list()
-    if not panda_serials:
-      raise PandaError("No panda found")
-
-    cls._panda = Panda(panda_serials[0])
+    panda, selection = select_extraction_panda()
+    cls.last_panda_selection = selection
+    print(f"{selection['description']} | {selection['serial']} "
+          f"({selection.get('mcu', '?')}, harness={selection.get('car_harness_status')}, "
+          f"voltage={selection.get('voltage')}, ignition={selection.get('ignition_line')})", flush=True)
+    cls._panda = panda
     return cls._panda
 
   @classmethod
@@ -134,32 +165,81 @@ class TSKExtractor:
     panda = cls._connect_panda()
     panda.set_safety_mode(CarParams.SafetyModel.elm327)
 
-    uds_client = UdsClient(panda, cls.ADDR, cls.ADDR + 8, cls.BUS, timeout=0.1, response_pending_timeout=0.1)
+    uds_client = UdsClient(panda, cls.ADDR, cls.ADDR + 8, cls.BUS,
+                           timeout=cls.UDS_TIMEOUT,
+                           response_pending_timeout=cls.UDS_RESPONSE_PENDING_TIMEOUT)
 
-    print("Getting application versions...")
+    # Drain stale CAN frames queued while manager/pandad were stopped; a full
+    # USB rx ring can otherwise hide the UDS response until timeout.
+    for bus in range(3):
+      try:
+        panda.can_clear(1 << bus)
+      except Exception:
+        pass
+
+    def _drain_uds():
+      # CanClient.recv is a generator; next() executes its _recv_buffer(drain=True).
+      try:
+        next(uds_client._can_client.recv(drain=True), None)
+      except Exception:
+        pass
+
+    def _uds_call(fn, attempts: int = cls.UDS_ATTEMPTS):
+      """Retry UDS calls whose single response frame was lost to CAN RX overflow."""
+      return retry_uds_call(fn, attempts=attempts, drain=_drain_uds,
+                            transient_exceptions=(MessageTimeoutError, InvalidServiceIdError))
+
+    _drain_uds()
+
+    print("Getting application versions...", flush=True)
+
+    def _read_app_version():
+      last_err = None
+      for attempt in range(2):
+        try:
+          return _uds_call(lambda: uds_client.read_data_by_identifier(
+            DATA_IDENTIFIER_TYPE.APPLICATION_SOFTWARE_IDENTIFICATION), attempts=2)
+        except (AssertionError, InvalidServiceIdError, MessageTimeoutError, NegativeResponseError) as e:
+          last_err = e
+          if attempt == 0:
+            # A cold ECU in the DEFAULT diagnostic session rejects 0x22 F1 90
+            # with "service not supported in active session". Enter extended
+            # diagnostic once before declaring that no vehicle is present.
+            try:
+              _uds_call(lambda: uds_client.diagnostic_session_control(SESSION_TYPE.EXTENDED_DIAGNOSTIC), attempts=2)
+            except Exception:
+              pass
+      raise last_err
 
     try:
-      app_version = uds_client.read_data_by_identifier(DATA_IDENTIFIER_TYPE.APPLICATION_SOFTWARE_IDENTIFICATION)
-      print(f" - APPLICATION_SOFTWARE_IDENTIFICATION (application): {str(app_version)}")
-    except (AssertionError, InvalidServiceIdError, MessageTimeoutError, NegativeResponseError):
-      raise RetryError("未检测到车辆")
+      app_version = _read_app_version()
+      print(f" - APPLICATION_SOFTWARE_IDENTIFICATION (application): {str(app_version)}", flush=True)
+    except (AssertionError, InvalidServiceIdError, MessageTimeoutError, NegativeResponseError) as e:
+      role = cls.last_panda_selection.get("role_label", "Panda") if cls.last_panda_selection else "Panda"
+      raise RetryError(f"未检测到车辆（{role}，{type(e).__name__}）") from e
 
     if app_version not in cls.APPLICATION_VERSIONS:
       print(f"Unexpected application version (ignored): {str(app_version)}")
 
-    # Mandatory flow of diagnostic sessions
+    # Mandatory flow of diagnostic sessions. Retry each step on a lost response
+    # before blaming the vehicle's Not Ready to Drive state.
     try:
-      uds_client.diagnostic_session_control(SESSION_TYPE.DEFAULT)
-      uds_client.diagnostic_session_control(SESSION_TYPE.EXTENDED_DIAGNOSTIC)
-      uds_client.diagnostic_session_control(SESSION_TYPE.PROGRAMMING)
-      uds_client.diagnostic_session_control(SESSION_TYPE.DEFAULT)
-      uds_client.diagnostic_session_control(SESSION_TYPE.EXTENDED_DIAGNOSTIC)
-    except (InvalidServiceIdError, MessageTimeoutError, NegativeResponseError):
-      raise RetryError("车辆未处于「未就绪行驶」(Not Ready to Drive) 模式")
+      for session in (SESSION_TYPE.DEFAULT, SESSION_TYPE.EXTENDED_DIAGNOSTIC, SESSION_TYPE.PROGRAMMING,
+                      SESSION_TYPE.DEFAULT, SESSION_TYPE.EXTENDED_DIAGNOSTIC):
+        _uds_call(lambda s=session: uds_client.diagnostic_session_control(s))
+    except (InvalidServiceIdError, MessageTimeoutError, NegativeResponseError) as e:
+      if isinstance(e, MessageTimeoutError):
+        raise RetryError("UDS 会话切换超时（CAN 接收拥塞，已重试 "
+                         f"{cls.UDS_ATTEMPTS} 次；panda 丢帧计数 "
+                         f"{panda.health().get('rx_buffer_overflow', '?')}）。"
+                         "请确认车辆处于「未就绪行驶」(Not Ready to Drive) 模式后重试") from e
+      raise RetryError(f"UDS 会话切换被 ECU 拒绝（{e}）；请熄火并重新上电至"
+                       "「未就绪行驶」(Not Ready to Drive) 模式后重试") from e
 
     # Get bootloader version
     try:
-      bl_version = uds_client.read_data_by_identifier(DATA_IDENTIFIER_TYPE.APPLICATION_SOFTWARE_IDENTIFICATION)
+      bl_version = _uds_call(lambda: uds_client.read_data_by_identifier(
+        DATA_IDENTIFIER_TYPE.APPLICATION_SOFTWARE_IDENTIFICATION))
     except (AssertionError, InvalidServiceIdError, MessageTimeoutError, NegativeResponseError):
       raise RetryError(f"无法读取引导程序版本 ({format_version_for_error_display(app_version)})")
     print(f" - APPLICATION_SOFTWARE_IDENTIFICATION (bootloader) {str(bl_version)}")
@@ -172,14 +252,14 @@ class TSKExtractor:
 
     # Go back to programming session
     try:
-      uds_client.diagnostic_session_control(SESSION_TYPE.PROGRAMMING)
+      _uds_call(lambda: uds_client.diagnostic_session_control(SESSION_TYPE.PROGRAMMING))
     except (InvalidServiceIdError, MessageTimeoutError, NegativeResponseError):
       raise RetryError("无法进入编程会话以读取引导程序版本")
 
     # Security Access - Request Seed
     try:
       seed_payload = b"\x00" * 16
-      seed = uds_client.security_access(ACCESS_TYPE.REQUEST_SEED, data_record=seed_payload)
+      seed = _uds_call(lambda: uds_client.security_access(ACCESS_TYPE.REQUEST_SEED, data_record=seed_payload))
 
       key = AES.new(cls.SEED_KEY_SECRET, AES.MODE_ECB).decrypt(seed_payload)
       key = AES.new(key, AES.MODE_ECB).encrypt(seed)
@@ -190,7 +270,7 @@ class TSKExtractor:
       print(" - KEY:", key.hex())
 
       # Security Access - Send Key
-      uds_client.security_access(ACCESS_TYPE.SEND_KEY, key)
+      _uds_call(lambda: uds_client.security_access(ACCESS_TYPE.SEND_KEY, key))
       print(" - Key OK!")
 
     except (InvalidServiceIdError, MessageTimeoutError, NegativeResponseError):
@@ -201,14 +281,14 @@ class TSKExtractor:
 
     try:
       # Write something to DID 203, not sure why but needed for state machine
-      uds_client.write_data_by_identifier(0x203, b"\x00" * 5)
+      _uds_call(lambda: uds_client.write_data_by_identifier(0x203, b"\x00" * 5))
 
       # Write KEY and IV to DID 201/202, prerequisite for request download
       print(" - Write data by identifier 0x201", cls.DID_201_KEY.hex())
-      uds_client.write_data_by_identifier(0x201, cls.DID_201_KEY)
+      _uds_call(lambda: uds_client.write_data_by_identifier(0x201, cls.DID_201_KEY))
 
       print(" - Write data by identifier 0x202", cls.DID_202_IV.hex())
-      uds_client.write_data_by_identifier(0x202, cls.DID_202_IV)
+      _uds_call(lambda: uds_client.write_data_by_identifier(0x202, cls.DID_202_IV))
 
       # Request download to RAM
       data = b"\x01"  # [1] Format
@@ -221,7 +301,7 @@ class TSKExtractor:
       print("\nUpload payload...")
 
       print(" - Request download")
-      resp = uds_client._uds_request(SERVICE_TYPE.REQUEST_DOWNLOAD, data=data)
+      resp = _uds_call(lambda: uds_client._uds_request(SERVICE_TYPE.REQUEST_DOWNLOAD, data=data))
 
       # Upload payload
       payload = open(PAYLOAD_PATH, "rb").read()
@@ -229,9 +309,10 @@ class TSKExtractor:
       chunk_size = 0x400
       for i in range(len(payload) // chunk_size):
         print(f" - Transfer data {i}")
-        uds_client.transfer_data(i + 1, payload[i * chunk_size:(i + 1) * chunk_size])
+        chunk = payload[i * chunk_size:(i + 1) * chunk_size]
+        _uds_call(lambda block=i + 1, dat=chunk: uds_client.transfer_data(block, dat))
 
-      uds_client.request_transfer_exit()
+      _uds_call(lambda: uds_client.request_transfer_exit())
 
       print("\nVerify payload...")
 
@@ -247,7 +328,7 @@ class TSKExtractor:
       data += struct.pack('!I', 0xfebf0000)
       data += struct.pack('!I', 0x1000)
 
-      uds_client.routine_control(ROUTINE_CONTROL_TYPE.START, 0x10f0, data)
+      _uds_call(lambda: uds_client.routine_control(ROUTINE_CONTROL_TYPE.START, 0x10f0, data))
       print(" - Routine control 0x10f0 OK!")
 
     except (InvalidServiceIdError, MessageTimeoutError, NegativeResponseError):
