@@ -33,6 +33,25 @@ class PandaError(Exception):
   pass
 
 
+def retry_uds_call(fn, *, attempts: int = 3, drain=None,
+                   transient_exceptions: tuple[type[Exception], ...] = ()):
+  """Retry a UDS call whose response frame was dropped by CAN RX overflow.
+
+  Only transient exceptions are retried; real negative responses (e.g. vehicle
+  not in Not Ready to Drive) surface immediately without masking their cause.
+  """
+  last_err = None
+  for _ in range(attempts):
+    try:
+      return fn()
+    except transient_exceptions as e:
+      last_err = e
+      if drain is not None:
+        drain()
+      time.sleep(0.1)
+  raise last_err
+
+
 def format_version_for_error_display(version1, version2=None, length=8):
   version_str = ""
 
@@ -167,15 +186,8 @@ class TSKExtractor:
 
     def _uds_call(fn, attempts: int = cls.UDS_ATTEMPTS):
       """Retry UDS calls whose single response frame was lost to CAN RX overflow."""
-      last_err = None
-      for attempt in range(attempts):
-        try:
-          return fn()
-        except (MessageTimeoutError, InvalidServiceIdError) as e:
-          last_err = e
-          _drain_uds()
-          time.sleep(0.1)
-      raise last_err
+      return retry_uds_call(fn, attempts=attempts, drain=_drain_uds,
+                            transient_exceptions=(MessageTimeoutError, InvalidServiceIdError))
 
     _drain_uds()
 
